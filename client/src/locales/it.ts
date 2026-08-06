@@ -197,9 +197,6 @@ export default {
 		quality: "Qualità",
 		"playback-speed": "Velocità di riproduzione",
 		"mute-volume": "Disattiva audio",
-		"close-chat": "Chiudi chat",
-		"open-chat": "Apri chat",
-		"scroll-chat-bottom": "Scorri fino in fondo",
 		"shuffle-queue": "Riproduzione casuale coda",
 		"switch-layout": "Cambia layout",
 		"default-layout": "Layout predefinito",
@@ -228,10 +225,6 @@ export default {
 		title: "@:footer.privacy-policy",
 		eyebrow: "Le cose scritte in piccolo",
 		contact: "Informazioni di contatto",
-	},
-	chat: {
-		title: "Chat",
-		"type-here": "Scrivi il tuo messaggio qui...",
 	},
 	"share-invite": {
 		title: "Condividi invito",

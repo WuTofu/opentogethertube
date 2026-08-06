@@ -197,9 +197,6 @@ export default {
 		"toggle-off": "关",
 		"mute-volume": "静音",
 		volume: "音量",
-		"close-chat": "关闭聊天",
-		"open-chat": "打开聊天",
-		"scroll-chat-bottom": "滚动到底部",
 		"shuffle-queue": "随机播放队列",
 		"switch-layout": "切换布局",
 		"default-layout": "默认布局",
@@ -228,18 +225,6 @@ export default {
 		title: "@:footer.privacy-policy",
 		eyebrow: "细则说明",
 		contact: "联系方式",
-	},
-	chat: {
-		title: "聊天",
-		"type-here": "在此输入你的消息…",
-		placement: {
-			label: "聊天位置",
-			"in-video": "视频内",
-			panel: "侧边栏",
-			"youtube-unsupported": "YouTube 不允许在其播放器上方显示聊天。",
-		},
-		"move-into-video": "将聊天移入视频区域",
-		"resize-panel": "调整聊天面板大小，双击可重置。",
 	},
 	"share-invite": {
 		title: "分享邀请",
