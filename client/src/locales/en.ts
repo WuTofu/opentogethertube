@@ -199,9 +199,6 @@ export default {
 		"toggle-off": "Off",
 		"mute-volume": "Mute",
 		volume: "Volume",
-		"close-chat": "Close chat",
-		"open-chat": "Open chat",
-		"scroll-chat-bottom": "Scroll to bottom",
 		"shuffle-queue": "Shuffle queue",
 		"switch-layout": "Switch layout",
 		"default-layout": "Default layout",
@@ -230,18 +227,6 @@ export default {
 		title: "@:footer.privacy-policy",
 		eyebrow: "The fine print",
 		contact: "Contact Info",
-	},
-	chat: {
-		title: "Chat",
-		"type-here": "Type your message here...",
-		placement: {
-			label: "Chat placement",
-			"in-video": "In video",
-			panel: "Panel",
-			"youtube-unsupported": "YouTube doesn't allow chat over its player.",
-		},
-		"move-into-video": "Move chat into the video",
-		"resize-panel": "Resize chat panel. Double-click to reset.",
 	},
 	"share-invite": {
 		title: "Share Invite",
