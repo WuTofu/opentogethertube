@@ -48,6 +48,9 @@ import { useCaptions, useHdr, useQualities } from "../composables";
 import { pickSubtitleTrackForLanguages } from "@/util/subtitle-language";
 import { normalizeVtt } from "@/util/vtt";
 import { JassubSubtitleRenderer } from "./jassub-subtitle-renderer";
+import { applyMoviWorkarounds } from "./movi-workarounds";
+
+applyMoviWorkarounds();
 
 interface Props {
 	service: string;
@@ -281,10 +284,11 @@ function setPosition(position: number) {
 		console.error("player not ready");
 		return;
 	}
+	const target = Math.max(position, MIN_POSITION);
 	if (isLoaded) {
-		moviElem.value.currentTime = position;
+		moviElem.value.currentTime = target;
 	} else {
-		moviElem.value.startat = position;
+		moviElem.value.startat = target;
 	}
 }
 
@@ -368,6 +372,11 @@ function getVideoTracks(): VideoTrack[] {
 	}));
 }
 
+/** The earliest position to seek to, in seconds. The first keyframe is often slightly after 0 (B-frame
+ * delay). A seek to before it makes movi search the whole file over the network, and then skip that
+ * keyframe and everything up to the next one, so the picture stays black for a long time. */
+const MIN_POSITION = 0.1;
+
 /** Whether the current file has loaded. Until then a position has to go through movi's startat:
  * movi ends a load by seeking there (0 by default), which overrides any earlier seek. */
 let isLoaded = false;
@@ -376,7 +385,7 @@ let isLoaded = false;
  * source(), because it only starts loading a microtask later. */
 let playOnLoad = false;
 
-function setSource(url: string, startAt = 0) {
+function setSource(url: string, startAt = MIN_POSITION) {
 	if (!moviElem.value) {
 		return;
 	}

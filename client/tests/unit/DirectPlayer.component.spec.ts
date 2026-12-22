@@ -8,7 +8,7 @@ import DirectPlayer from "@/components/players/DirectPlayer.vue";
 import OmniPlayer from "@/components/players/OmniPlayer.vue";
 import { mountComponent } from "./component-test-utils";
 
-vi.mock("movi-player/element/slim", () => ({}));
+vi.mock("movi-player/element/slim", () => ({ MoviPlayer: {} }));
 vi.mock("movi-player/movi.wasm?url", () => ({ default: "movi.wasm" }));
 
 const { renderers } = vi.hoisted(() => ({ renderers: [] as unknown[] }));
@@ -159,7 +159,16 @@ describe("DirectPlayer", () => {
 		await wrapper.setProps({ source: direct("b.mp4") });
 		await settle();
 		await fire("loadeddata");
-		expect(movi.currentTime).toBe(0);
+		expect(movi.currentTime).toBeLessThan(1);
+	});
+
+	it("never seeks to before the first keyframe", async () => {
+		// HEVC files with B-frames typically have it at 0.083; movi shows black when sent to 0
+		const { movi, fire, directPlayer } = await mountPlayer(direct("a.mkv"));
+		await fire("loadeddata");
+		expect(movi.currentTime).toBeGreaterThan(0.083);
+		directPlayer.setPosition(0);
+		expect(movi.currentTime).toBeGreaterThan(0.083);
 	});
 
 	it("plays the next video by itself", async () => {
