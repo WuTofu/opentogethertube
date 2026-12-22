@@ -86,6 +86,14 @@ export interface MediaPlayerWithQuality extends MediaPlayer {
 	getCurrentActiveQuality(): number | null;
 }
 
+export interface MediaPlayerWithHdr extends MediaPlayer {
+	setHdrEnabled(enabled: boolean): void;
+}
+
+export interface MediaPlayerWithStableVolume extends MediaPlayer {
+	setStableVolumeEnabled(enabled: boolean): void;
+}
+
 export class MediaPlayerV2 {
 	player: Ref<MediaPlayer | null> = shallowRef(null);
 	apiReady = ref(false);
@@ -214,6 +222,19 @@ export function usePlaybackRate() {
 		playbackRate,
 		availablePlaybackRates,
 	};
+}
+
+/** Whether the loaded video is HDR. Set by the player once the video has loaded. */
+const isHdrSupported: Ref<boolean> = ref(false);
+
+export function useHdr() {
+	return { isHdrSupported };
+}
+
+const isStableVolumeSupported: Ref<boolean> = ref(false);
+
+export function useStableVolume() {
+	return { isStableVolumeSupported };
 }
 
 export interface MediaPlayerError {

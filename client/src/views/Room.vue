@@ -608,6 +608,11 @@ export default defineComponent({
 
 		function onPlayerApiReady() {
 			console.debug("internal player API is now ready");
+			// The timestamp watcher never fires while the room is paused, so without this a direct
+			// video opened in a paused room would sit at 0 instead of the room's position.
+			if (["direct", "googledrive", "odysee"].includes(currentSource.value?.service ?? "")) {
+				player.setPosition(truePosition.value);
+			}
 		}
 
 		async function onPlaybackChange(changeTo: boolean) {

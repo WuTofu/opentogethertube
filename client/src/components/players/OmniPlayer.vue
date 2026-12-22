@@ -178,12 +178,16 @@ import {
 	type MediaPlayerError,
 	type MediaPlayerWithAudioBoost,
 	type MediaPlayerWithCaptions,
+	type MediaPlayerWithHdr,
 	type MediaPlayerWithPlaybackRate,
 	type MediaPlayerWithQuality,
+	type MediaPlayerWithStableVolume,
 	useCaptions,
+	useHdr,
 	useMediaPlayer,
 	usePlaybackRate,
 	useQualities,
+	useStableVolume,
 	useVolume,
 } from "../composables";
 
@@ -228,6 +232,14 @@ function implementsAudioBoost(p: MediaPlayer | null): p is MediaPlayerWithAudioB
 	return !!p && "setAudioBoost" in p;
 }
 
+function implementsHdr(p: MediaPlayer | null): p is MediaPlayerWithHdr {
+	return !!p && "setHdrEnabled" in p;
+}
+
+function implementsStableVolume(p: MediaPlayer | null): p is MediaPlayerWithStableVolume {
+	return !!p && "setStableVolumeEnabled" in p;
+}
+
 function isCaptionsSupported() {
 	if (!controls.checkForPlayer(player.value)) {
 		return false;
@@ -245,12 +257,30 @@ function isQualitySupported() {
 const volume = useVolume();
 const captions = useCaptions();
 const qualities = useQualities();
+const hdr = useHdr();
+const stableVolume = useStableVolume();
 const nativeYoutubeControls = computed(() => store.state.settings.nativeYoutubeControls);
 watch(
 	() => store.state.settings.audioBoost,
 	v => {
 		if (player.value && implementsAudioBoost(player.value)) {
 			player.value.setAudioBoost(v);
+		}
+	},
+);
+watch(
+	() => store.state.settings.hdr,
+	v => {
+		if (player.value && implementsHdr(player.value)) {
+			player.value.setHdrEnabled(v);
+		}
+	},
+);
+watch(
+	() => store.state.settings.stableVolume,
+	v => {
+		if (player.value && implementsStableVolume(player.value)) {
+			player.value.setStableVolumeEnabled(v);
 		}
 	},
 );
@@ -271,6 +301,9 @@ watch(player, v => {
 		qualities.isAutoQualitySupported.value = false;
 		playbackRate.availablePlaybackRates.value = [1];
 	}
+	// the new player reports HDR itself once its video has loaded
+	hdr.isHdrSupported.value = false;
+	stableVolume.isStableVolumeSupported.value = false;
 });
 watch(captions.isCaptionsEnabled, v => {
 	if (player.value && implementsCaptions(player.value)) {
@@ -335,6 +368,13 @@ async function onApiReady() {
 		player.value.setVolume(volume.volume.value);
 		if (implementsAudioBoost(player.value)) {
 			player.value.setAudioBoost(store.state.settings.audioBoost);
+		}
+		if (implementsHdr(player.value)) {
+			player.value.setHdrEnabled(store.state.settings.hdr);
+		}
+		if (implementsStableVolume(player.value)) {
+			stableVolume.isStableVolumeSupported.value = true;
+			player.value.setStableVolumeEnabled(store.state.settings.stableVolume);
 		}
 	}
 	if (implementsCaptions(player.value)) {

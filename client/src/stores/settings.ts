@@ -13,6 +13,10 @@ export interface SettingsState {
 	defaultRoomSettings?: DefaultRoomSettings;
 	enableAdapterSelector: boolean;
 	nativeYoutubeControls: boolean;
+	/** Render HDR videos in HDR (direct videos only). */
+	hdr: boolean;
+	/** Even out loudness with a compressor (direct videos only). */
+	stableVolume: boolean;
 }
 
 export type DefaultRoomSettings = Pick<RoomSettings, "autoSkipSegmentCategories">;
@@ -48,6 +52,8 @@ export const settingsModule: Module<SettingsState, unknown> = {
 		sfxVolume: 0.8,
 		enableAdapterSelector: false,
 		nativeYoutubeControls: true,
+		hdr: true,
+		stableVolume: false,
 	},
 	mutations: {
 		UPDATE(state, settings: Partial<SettingsState>) {

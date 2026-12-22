@@ -39,7 +39,15 @@ export default defineConfig({
 		__COMMIT_HASH__: JSON.stringify(gitCommit()),
 	},
 	base: process.env.OTT_BASE_URL || "/",
-	plugins: [vue(), tailwindcss()],
+	plugins: [
+		vue({
+			template: {
+				// <movi-player> is a web component registered by DirectPlayer, not a Vue component
+				compilerOptions: { isCustomElement: tag => tag === "movi-player" },
+			},
+		}),
+		tailwindcss(),
+	],
 	// css: {
 	// 	preprocessorOptions: {
 	// 		scss: {

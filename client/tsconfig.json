@@ -3,7 +3,10 @@
 	"compilerOptions": {
 		"target": "es2018",
 		"paths": {
-			"@/*": ["./src/*"]
+			"@/*": ["./src/*"],
+			// only reachable through its package.json exports, which are turned off below
+			"movi-player/element": ["../node_modules/movi-player/dist/element.d.ts"],
+			"movi-player/element/slim": ["../node_modules/movi-player/dist/element.d.ts"]
 		},
 		"jsx": "preserve",
 		// ott-common and vuex export extensionless subpaths ("./*": "./*")

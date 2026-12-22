@@ -185,6 +185,11 @@ const testVideos: Record<string, Array<[string, string]>> = import.meta.env.DEV
 					"test direct 3 (manifest, ass subtitle)",
 					"https://cdn.jsdelivr.net/gh/dyc3/opentogethertube@master/tests/assets/custom_manifest_ass.json",
 				],
+				[
+					"test direct 4 (mkv, embedded subtitles)",
+					// raw.githubusercontent, not jsDelivr: jsDelivr refuses files this size (32 MB)
+					"https://raw.githubusercontent.com/ietf-wg-cellar/matroska-test-files/master/test_files/test5.mkv",
+				],
 			],
 			HLS: [
 				[

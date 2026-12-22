@@ -15,6 +15,8 @@
 				<VolumeControl :compact="compact" />
 				<TimestampDisplay :current-position="truePosition" data-cy="timestamp-display" />
 				<div class="grow"><!-- Spacer --></div>
+				<HdrButton v-if="!compact" />
+				<StableVolumeButton v-if="!compact" />
 				<ClosedCaptionsSwitcher v-if="!compact" />
 				<PlaybackRateSwitcher v-if="!compact" />
 				<VideoSettings :compact="compact" />
@@ -37,6 +39,8 @@ import VolumeControl from "./VolumeControl.vue";
 import PlaybackRateSwitcher from "./PlaybackRateSwitcher.vue";
 import VideoSettings from "./VideoSettings.vue";
 import PictureInPictureButton from "./PictureInPictureButton.vue";
+import HdrButton from "./HdrButton.vue";
+import StableVolumeButton from "./StableVolumeButton.vue";
 
 withDefaults(
 	defineProps<{

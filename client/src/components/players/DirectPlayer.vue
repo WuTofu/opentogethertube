@@ -1,50 +1,53 @@
 <template>
 	<div class="direct">
-		<video
-			ref="videoElem"
-			preload="auto"
-			crossorigin="anonymous"
+		<movi-player
+			ref="moviElem"
+			:wasmurl="moviWasmUrl"
+			fallback="native"
+			persist=""
+			nohotkeys
+			objectfit="contain"
 			@canplay="onCanPlay"
+			@loadeddata="onLoadedData"
 			@playing="onPlaying"
 			@pause="onPaused"
-			@play="onWaiting"
-			@waiting="onWaiting"
-			@stalled="onBuffering"
+			@waiting="onBuffering"
 			@loadstart="onBuffering"
 			@progress="onProgress"
+			@trackschange="onTracksChange"
 			@ended="onEnd"
 			@error="onError"
-		>
-			<track
-				v-for="track in vttSources"
-				:key="track.url"
-				kind="subtitles"
-				:src="track.url"
-				:srclang="track.srclang"
-				:label="track.name"
-				:default="track.default"
-			/>
-		</video>
-		<canvas ref="subtitleCanvas" v-show="assVisible" class="jassub-canvas" />
+		/>
 	</div>
 </template>
 
 <script lang="ts" setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, toRefs, watch } from "vue";
-import JASSUB from "jassub";
-import jassubWorkerUrl from "jassub/dist/worker/worker.js?worker&url";
-import jassubWasmUrl from "jassub/dist/wasm/jassub-worker.wasm?url";
-import jassubModernWasmUrl from "jassub/dist/wasm/jassub-worker-modern.wasm?url";
+import { computed, onMounted, ref, shallowRef, toRefs, watch } from "vue";
+import { useI18n } from "vue-i18n";
+// The slim build loads its WASM as a separate file instead of carrying it base64'd in the JS.
+// Its URL is passed explicitly (wasmurl) because Vite's dev pre-bundling moves the JS away from
+// the movi.wasm it would otherwise look for next to itself. Setting wasmurl also turns off movi's
+// default hand-off to a native <video> when it can't play a file, so fallback="native" restores it.
+// The empty persist stops movi from remembering volume, speed, HDR, subtitles etc. by itself and
+// putting them back over OTT's own settings (and the room's speed) after a video loads.
+import "movi-player/element/slim";
+import moviWasmUrl from "movi-player/movi.wasm?url";
+import type { MoviElement, SubtitleTrack } from "movi-player/element";
 import type { CaptionTrack, VideoTrack } from "@/models/media-tracks";
 import type { CustomMediaManifest } from "ott-common/models/zod-schemas.js";
 import { getSubtitleFormatFromUrl, type SubtitleFormat } from "ott-common/subtitles.js";
 import type {
 	MediaPlayerWithAudioBoost,
 	MediaPlayerWithCaptions,
+	MediaPlayerWithHdr,
 	MediaPlayerWithPlaybackRate,
 	MediaPlayerWithQuality,
+	MediaPlayerWithStableVolume,
 } from "../composables";
-import { useCaptions, useMediaAudioBoost, useQualities } from "../composables";
+import { useCaptions, useHdr, useQualities } from "../composables";
+import { pickSubtitleTrackForLanguages } from "@/util/subtitle-language";
+import { normalizeVtt } from "@/util/vtt";
+import { JassubSubtitleRenderer } from "./jassub-subtitle-renderer";
 
 interface Props {
 	service: string;
@@ -62,15 +65,20 @@ interface SubtitleSource {
 	default?: boolean;
 }
 
+/** One entry of the captions menu: a subtitle file from the manifest, or a track inside the video. */
+type CaptionEntry =
+	| { kind: "external"; source: SubtitleSource }
+	| { kind: "embedded"; track: SubtitleTrack };
+
 const props = defineProps<Props>();
 const { videoUrl, videoMime, thumbnail, subtitleUrl } = toRefs(props);
-const videoElem = ref<HTMLVideoElement | undefined>();
-const subtitleCanvas = ref<HTMLCanvasElement | undefined>();
-const assVisible = ref(false);
+const { t } = useI18n();
+const moviElem = ref<MoviElement | undefined>();
 const captions = useCaptions();
-const audioBoost = useMediaAudioBoost(videoElem);
 const qualities = useQualities();
+const hdr = useHdr();
 const manifest = ref<CustomMediaManifest | null>(null);
+const embeddedTracks = shallowRef<SubtitleTrack[]>([]);
 
 // kept outside subtitleSources's computed() factory to dodge a noVueRefAsOperand false
 // positive: biome's nursery rule flags property access on nested callback params when the
@@ -87,12 +95,7 @@ function textTracksToSubtitleSources(
 	}));
 }
 
-function isVttSource(track: SubtitleSource): boolean {
-	return track.format === "vtt";
-}
-
-// unifies manifest text tracks and the single legacy subtitleUrl prop into one indexable list,
-// used to render native <track> elements (vtt) and to drive the jassub renderer (ass)
+// unifies manifest text tracks and the single legacy subtitleUrl prop into one list
 const subtitleSources = computed<SubtitleSource[]>(() => {
 	if (videoMime.value === "application/json") {
 		return textTracksToSubtitleSources(manifest.value?.textTracks ?? []);
@@ -108,106 +111,109 @@ const subtitleSources = computed<SubtitleSource[]>(() => {
 		},
 	];
 });
-const vttSources = computed(() => subtitleSources.value.filter(isVttSource));
 
-// maps an index into subtitleSources to the corresponding index in videoElem.textTracks,
-// counting only the vtt entries that precede it (ass tracks don't get a native <track>)
-function nativeTrackIndex(sourceIndex: number): number {
-	let count = 0;
-	for (let i = 0; i < sourceIndex; i++) {
-		if (subtitleSources.value[i]?.format === "vtt") {
-			count++;
-		}
-	}
-	return count;
+// movi selects external subtitles by language, but manifest tracks may share or leave out srclang,
+// so each source gets its own made-up language key instead
+function subtitleKey(idx: number): string {
+	return `sub-${idx}`;
 }
 
-// created lazily on first ASS use, then kept alive for the component's lifetime: its canvas
-// can only be transferred to the worker once, so VTT<->ASS toggles and ASS->ASS track changes
-// reuse this instance instead of tearing it down and rebuilding a new worker
-let jassubInstance: JASSUB | null = null;
+// Manifest tracks always come first: embedded tracks only appear once the video has loaded,
+// and appending them keeps every manifest track's index (and so captions.currentTrack) stable.
+const captionEntries = computed<CaptionEntry[]>(() => [
+	...subtitleSources.value.map(source => ({ kind: "external" as const, source })),
+	...embeddedTracks.value.map(track => ({ kind: "embedded" as const, track })),
+]);
 
-function destroyJassub() {
-	const inst = jassubInstance;
-	jassubInstance = null;
-	assVisible.value = false;
-	if (inst) {
-		inst.destroy().catch(e => {
-			console.error("DirectPlayer: error destroying jassub:", e);
-		});
-	}
+function isAssCodec(codec: string): boolean {
+	return codec === "ass" || codec === "ssa";
 }
 
-// JASSUB's default font has no CJK glyphs, so fonts a subtitle asks for but can't be found would
-// render as empty boxes. This is the single full WOFF from Google Fonts: its CSS API only gives
-// modern browsers ~100 unicode-range slices, and JASSUB can't assemble those. Only downloaded
-// (about 4 MB) once a subtitle actually needs the fallback.
-const SUBTITLE_FALLBACK_FONT = "Noto Sans Tc";
-const SUBTITLE_FALLBACK_FONT_URL =
-	"https://fonts.gstatic.com/s/notosanstc/v40/-nFuOG829Oofr2wohFbTp9ifNAn722rq0MXz76Cy_Ck.woff";
+/** Set per video when no subtitle file is marked default; spent once embedded tracks are known. */
+let autoPickPending = false;
 
-// every track change is chained onto this promise, so switches always run in the order they
-// were requested and the last one wins, instead of racing on the async jassub calls below
-let trackQueue: Promise<void> = Promise.resolve();
+/** The caption asked for last, as an index into captionEntries, or -1 for none. */
+let wantedCaption = -1;
 
-function applyActiveTrack(idx: number, enabled: boolean): Promise<void> {
+/** The caption movi is showing (-1 for none), or null when that isn't known: a new file has
+ * loaded, or a switch is under way or failed. Tracked here rather than asked of movi, which
+ * doesn't count a track drawn through jassub as active. */
+let appliedCaption: number | null = null;
+
+// every caption change is chained onto this promise, so switches never race on the async movi
+// calls below. Each one applies whatever is wanted by the time it runs, so asking for the same
+// caption several times (OmniPlayer's watchers repeat our own changes) only applies it once.
+let captionQueue: Promise<void> = Promise.resolve();
+let subtitleFetch = new AbortController();
+
+function applyCaption(idx: number): Promise<void> {
+	if (idx !== wantedCaption) {
+		wantedCaption = idx;
+		// don't let a slow download of a subtitle nobody wants any more hold up the queue
+		subtitleFetch.abort();
+		subtitleFetch = new AbortController();
+	}
 	// caught here (not left to the caller) so a failed switch doesn't reject the shared chain
 	// and skip every switch queued after it
-	trackQueue = trackQueue
-		.then(() => doApplyTrack(idx, enabled))
-		.catch(e => {
+	captionQueue = captionQueue.then(doApplyCaption).catch(e => {
+		if ((e as Error)?.name !== "AbortError") {
 			console.error("DirectPlayer: failed to apply subtitle track:", e);
-		});
-	return trackQueue;
+		}
+	});
+	return captionQueue;
 }
 
-async function doApplyTrack(idx: number, enabled: boolean) {
-	const source = idx >= 0 ? subtitleSources.value[idx] : undefined;
-
-	if (videoElem.value) {
-		for (let i = 0; i < videoElem.value.textTracks.length; i++) {
-			videoElem.value.textTracks[i].mode = "hidden";
-		}
-	}
-
-	if (source?.format === "ass" && enabled) {
-		if (!videoElem.value || !subtitleCanvas.value) {
-			return;
-		}
-		if (!jassubInstance) {
-			jassubInstance = new JASSUB({
-				video: videoElem.value,
-				canvas: subtitleCanvas.value,
-				subUrl: source.url,
-				workerUrl: jassubWorkerUrl,
-				wasmUrl: jassubWasmUrl,
-				modernWasmUrl: jassubModernWasmUrl,
-				// fall back to remote font queries so styles using fonts not installed
-				// locally (e.g. CJK/decorative fonts) still render instead of falling
-				// back to the default font
-				queryFonts: "localandremote",
-				availableFonts: { [SUBTITLE_FALLBACK_FONT]: SUBTITLE_FALLBACK_FONT_URL },
-				defaultFont: SUBTITLE_FALLBACK_FONT,
-			});
-			await jassubInstance.ready;
-		} else {
-			await jassubInstance.ready;
-			await jassubInstance.renderer.setTrackByUrl(source.url);
-		}
-		assVisible.value = true;
+async function doApplyCaption() {
+	const el = moviElem.value;
+	const idx = wantedCaption;
+	if (!el || idx === appliedCaption) {
 		return;
 	}
+	const entry = idx >= 0 ? captionEntries.value[idx] : undefined;
 
-	assVisible.value = false;
-	if (jassubInstance) {
-		await jassubInstance.ready;
-		jassubInstance.renderer.freeTrack();
-	}
-	if (source?.format === "vtt" && enabled && videoElem.value) {
-		const track = videoElem.value.textTracks[nativeTrackIndex(idx)];
-		if (track) {
-			track.mode = "showing";
+	// Turn everything off first. Picking an external track makes movi drop an embedded one, but
+	// picking an embedded track leaves an external one running, so both would show.
+	appliedCaption = null;
+	await el.selectSubtitleLang(null);
+	await el.player?.selectSubtitleTrack(null);
+	el.setSubtitleRenderer(null);
+
+	if (entry?.kind === "external") {
+		if (entry.source.format === "ass") {
+			el.setSubtitleRenderer(new JassubSubtitleRenderer({ externalUrl: entry.source.url }));
+		} else {
+			await showVtt(el, entry.source, subtitleKey(idx));
 		}
+	} else if (entry) {
+		// movi hands the whole selected embedded stream to a registered renderer, whatever its
+		// codec, so only register jassub for ASS and let movi draw SRT/PGS itself
+		if (isAssCodec(entry.track.codec)) {
+			el.setSubtitleRenderer(new JassubSubtitleRenderer());
+		}
+		await el.player?.selectSubtitleTrack(entry.track.id);
+	}
+	appliedCaption = idx;
+}
+
+async function showVtt(el: MoviElement, source: SubtitleSource, key: string) {
+	const { player } = el;
+	// The native <video> fallback has no addSubtitleTrack, and doesn't need it: there the browser
+	// parses the file. movi's own parser needs the file normalized first.
+	if (player && "addSubtitleTrack" in player) {
+		const response = await fetch(source.url, { signal: subtitleFetch.signal });
+		if (!response.ok) {
+			throw new Error(`HTTP ${response.status} for ${source.url}`);
+		}
+		const vtt = normalizeVtt(await response.text());
+		player.addSubtitleTrack({
+			url: `data:text/vtt;charset=utf-8,${encodeURIComponent(vtt)}`,
+			lang: key,
+			label: source.name ?? key,
+			format: "vtt",
+		});
+	}
+	if (!(await el.selectSubtitleLang(key))) {
+		throw new Error(`movi could not show ${source.url}`);
 	}
 }
 
@@ -216,7 +222,6 @@ const emit = defineEmits<{
 	"ready": [];
 	"playing": [];
 	"paused": [];
-	"waiting": [];
 	"buffering": [];
 	"error": [];
 	"end": [];
@@ -225,43 +230,62 @@ const emit = defineEmits<{
 }>();
 
 function play() {
-	if (!videoElem.value) {
+	if (!moviElem.value) {
 		console.error("player not ready");
 		return;
 	}
-	return videoElem.value.play();
+	playOnLoad = true;
+	return moviElem.value.play();
 }
 
 function pause() {
-	if (!videoElem.value) {
+	if (!moviElem.value) {
 		console.error("player not ready");
 		return;
 	}
-	videoElem.value.pause();
+	playOnLoad = false;
+	moviElem.value.pause();
 }
 
-function setVolume(volume: number) {
-	if (!videoElem.value) {
-		console.error("player not ready");
+let volume = 100;
+let audioBoost = 100;
+
+// movi's volume goes above 1 to boost audio, and clamps to its own maximum (200%)
+function applyVolume() {
+	if (!moviElem.value) {
 		return;
 	}
-	videoElem.value.volume = volume / 100;
+	moviElem.value.volume = (volume / 100) * (audioBoost / 100);
+}
+
+function setVolume(v: number) {
+	volume = v;
+	applyVolume();
+}
+
+function setAudioBoost(boost: number): void {
+	audioBoost = boost;
+	applyVolume();
 }
 
 function getPosition() {
-	if (!videoElem.value) {
+	if (!moviElem.value) {
 		console.error("player not ready");
 		return 0;
 	}
-	return videoElem.value.currentTime;
+	return moviElem.value.currentTime;
 }
 
 function setPosition(position: number) {
-	if (!videoElem.value) {
+	if (!moviElem.value) {
 		console.error("player not ready");
 		return;
 	}
-	videoElem.value.currentTime = position;
+	if (isLoaded) {
+		moviElem.value.currentTime = position;
+	} else {
+		moviElem.value.startat = position;
+	}
 }
 
 function isCaptionsSupported(): boolean {
@@ -269,54 +293,64 @@ function isCaptionsSupported(): boolean {
 }
 
 function setCaptionsEnabled(enabled: boolean): void {
-	if (!videoElem.value || captions.currentTrack.value === null) {
+	if (!moviElem.value || captions.currentTrack.value === null) {
 		return;
 	}
-	if (subtitleSources.value.length === 0) {
+	if (captionEntries.value.length === 0) {
+		return;
+	}
+	if (!enabled) {
+		applyCaption(-1);
 		return;
 	}
 	let idx = captions.currentTrack.value;
 	if (idx === -1) {
-		if (!enabled) {
-			return;
-		}
 		idx = 0;
 		captions.currentTrack.value = 0;
 	}
-	if (idx >= subtitleSources.value.length) {
+	if (idx >= captionEntries.value.length) {
 		console.warn("DirectPlayer: invalid captions track index:", idx);
 		return;
 	}
-	applyActiveTrack(idx, enabled);
+	applyCaption(idx);
 }
 
 function isCaptionsEnabled(): boolean {
-	if (!videoElem.value) {
-		return false;
-	}
-	if (assVisible.value) {
-		return true;
-	}
-	return Array.from(videoElem.value.textTracks).find(t => t.mode === "showing") !== undefined;
+	return (appliedCaption ?? -1) !== -1;
 }
 
 function getCaptionsTracks(): CaptionTrack[] {
-	return subtitleSources.value.map(track => ({
-		kind: "subtitles",
-		label: track.name,
-		srclang: track.srclang,
-		default: track.default,
-	}));
+	let embeddedCount = 0;
+	return captionEntries.value.map(entry => {
+		if (entry.kind === "external") {
+			return {
+				kind: "subtitles",
+				label: entry.source.name,
+				srclang: entry.source.srclang,
+				default: entry.source.default,
+			};
+		}
+		embeddedCount++;
+		return {
+			kind: "subtitles",
+			label:
+				entry.track.label ??
+				(entry.track.language
+					? undefined
+					: t("room.embedded-subtitle", { n: embeddedCount })),
+			srclang: entry.track.language,
+		};
+	});
 }
 
 function setCaptionsTrack(track: number): void {
-	if (!videoElem.value) {
+	if (!moviElem.value) {
 		console.error("player not ready");
 		return;
 	}
 	console.log("DirectPlayer: setCaptionsTrack:", track);
 	captions.currentTrack.value = track;
-	applyActiveTrack(track, true);
+	applyCaption(track);
 }
 
 function isQualitySupported(): boolean {
@@ -334,25 +368,54 @@ function getVideoTracks(): VideoTrack[] {
 	}));
 }
 
+/** Whether the current file has loaded. Until then a position has to go through movi's startat:
+ * movi ends a load by seeking there (0 by default), which overrides any earlier seek. */
+let isLoaded = false;
+
+/** Whether to play once the current file has loaded. movi drops a play() made right after
+ * source(), because it only starts loading a microtask later. */
+let playOnLoad = false;
+
+function setSource(url: string, startAt = 0) {
+	if (!moviElem.value) {
+		return;
+	}
+	isLoaded = false;
+	moviElem.value.startat = startAt;
+	// subtitles go in with the source: movi only reads <track> children on first connect, so
+	// they couldn't follow OTT reusing this element across videos
+	const subtitles = subtitleSources.value
+		.map((s, i) => ({
+			src: s.url,
+			lang: subtitleKey(i),
+			label: s.name ?? subtitleKey(i),
+			format: s.format,
+		}))
+		// ASS is drawn by jassub through setSubtitleRenderer; movi drawing it too would double it
+		.filter(s => s.format !== "ass");
+	moviElem.value.source({ video: { src: url }, subtitles });
+}
+
 function setVideoTrack(idx: number): void {
-	if (!manifest.value || !videoElem.value) {
+	const el = moviElem.value;
+	if (!manifest.value || !el) {
 		return;
 	}
 	const source = manifest.value.sources[idx];
 	if (!source) {
 		return;
 	}
-	const currentTime = videoElem.value.currentTime;
-	const wasPlaying = !videoElem.value.paused;
-	videoElem.value.src = source.url;
-	videoElem.value.load();
-	videoElem.value.currentTime = currentTime;
-	if (wasPlaying) {
-		videoElem.value.play().catch(e => {
-			console.error("DirectPlayer: error resuming after quality switch:", e);
-		});
-	}
 	qualities.currentVideoTrack.value = idx;
+	// OmniPlayer also calls this when loadVideoSource picks the first quality, which is loading
+	if (el.src === source.url) {
+		return;
+	}
+	// while an earlier switch is still loading, the player is paused at 0, so keep what that
+	// switch was going to resume
+	if (isLoaded) {
+		playOnLoad = !el.paused;
+	}
+	setSource(source.url, isLoaded ? el.currentTime : el.startat);
 }
 
 function isAutoQualitySupported(): boolean {
@@ -360,10 +423,10 @@ function isAutoQualitySupported(): boolean {
 }
 
 function getCurrentActiveQuality(): number | null {
-	if (!videoElem.value || !manifest.value) {
+	if (!moviElem.value || !manifest.value) {
 		return null;
 	}
-	return manifest.value.sources.findIndex(s => s.url === videoElem.value?.src) ?? -1;
+	return manifest.value.sources.findIndex(s => s.url === moviElem.value?.src) ?? -1;
 }
 
 function getAvailablePlaybackRates(): number[] {
@@ -371,85 +434,99 @@ function getAvailablePlaybackRates(): number[] {
 }
 
 function getPlaybackRate(): number {
-	if (!videoElem.value) {
+	if (!moviElem.value) {
 		console.error("player not ready");
 		return 1;
 	}
-	return videoElem.value.playbackRate;
+	return moviElem.value.playbackRate;
 }
 
 async function setPlaybackRate(rate: number): Promise<void> {
-	if (!videoElem.value) {
+	if (!moviElem.value) {
 		console.error("player not ready");
 		return;
 	}
-	videoElem.value.playbackRate = rate;
+	moviElem.value.playbackRate = rate;
 }
 
-function setAudioBoost(boost: number): void {
-	audioBoost.setBoost(boost);
+function setHdrEnabled(enabled: boolean): void {
+	if (moviElem.value) {
+		moviElem.value.hdr = enabled;
+	}
 }
+
+function setStableVolumeEnabled(enabled: boolean): void {
+	if (moviElem.value) {
+		moviElem.value.stableVolume = enabled;
+	}
+}
+
+let latestLoad = 0;
 
 async function loadVideoSource() {
 	console.log("DirectPlayer: loading video source:", videoUrl.value, videoMime.value);
-	if (!videoElem.value) {
+	const el = moviElem.value;
+	if (!el) {
 		console.error("player not ready");
 		return;
 	}
+	// a newer call takes over from this one, which must then stop at its next await
+	const load = ++latestLoad;
 	// Fix for captions from previous video still showing after source change; queued so it
-	// runs after any switch already in flight, and blocks the new default track below from
-	// jumping ahead of it
-	await applyActiveTrack(-1, false);
-	audioBoost.resetFailedSetup();
+	// runs after any switch already in flight
+	await applyCaption(-1);
+	if (load !== latestLoad) {
+		return;
+	}
 	manifest.value = null;
+	embeddedTracks.value = [];
+	hdr.isHdrSupported.value = false;
 
+	let url = videoUrl.value;
 	if (videoMime.value === "application/json") {
+		let loaded: CustomMediaManifest | undefined;
 		try {
 			const response = await fetch(videoUrl.value);
 			if (!response.ok) {
-				console.error("DirectPlayer: failed to fetch manifest:", response.status);
-				emit("error");
-				return;
+				throw new Error(`HTTP ${response.status}`);
 			}
-			manifest.value = (await response.json()) as CustomMediaManifest;
+			loaded = (await response.json()) as CustomMediaManifest;
 		} catch (e) {
 			console.error("DirectPlayer: failed to fetch manifest:", e);
+		}
+		if (load !== latestLoad) {
+			return;
+		}
+		if (!loaded) {
 			emit("error");
 			return;
 		}
+		manifest.value = loaded;
 		const firstSource = manifest.value.sources[0];
 		if (!firstSource) {
 			console.error("DirectPlayer: manifest has no sources");
 			emit("error");
 			return;
 		}
-		videoElem.value.src = firstSource.url;
+		url = firstSource.url;
 
 		qualities.videoTracks.value = getVideoTracks();
 		qualities.currentVideoTrack.value = 0;
 	} else {
-		videoElem.value.src = videoUrl.value;
-
 		qualities.videoTracks.value = [];
 		qualities.currentVideoTrack.value = -1;
 	}
 
-	if (subtitleSources.value.length > 0) {
-		// Wait for all vtt <track> elements to be inserted
-		await nextTick();
-	}
 	captions.captionsTracks.value = getCaptionsTracks();
-	const defaultTrackIdx = subtitleSources.value.findIndex(t => t.default);
+	const defaultTrackIdx = subtitleSources.value.findIndex(s => s.default);
 	captions.currentTrack.value = defaultTrackIdx;
+	autoPickPending = defaultTrackIdx === -1;
 	captions.isCaptionsEnabled.value = defaultTrackIdx !== -1;
-	if (defaultTrackIdx !== -1) {
-		await applyActiveTrack(defaultTrackIdx, true);
-	}
 
-	videoElem.value.poster = thumbnail.value ?? "";
-	videoElem.value.load();
+	el.poster = thumbnail.value ?? "";
+	setSource(url);
 	// this is needed to get the player to keep playing after the previous video has ended
-	videoElem.value.play();
+	playOnLoad = true;
 
 	console.log("DirectPlayer: current subtitle track:", captions.currentTrack.value);
 	console.log("DirectPlayer: current video track:", qualities.currentVideoTrack.value);
@@ -461,16 +538,89 @@ function onCanPlay() {
 	emit("ready");
 }
 
+function onLoadedData() {
+	const el = moviElem.value;
+	if (!el) {
+		return;
+	}
+	isLoaded = true;
+	if (playOnLoad) {
+		el.play().catch(e => {
+			console.warn("DirectPlayer: autoplay failed:", e);
+		});
+	}
+	// only known once the video has loaded, not yet when apiready fires
+	hdr.isHdrSupported.value = el.isHDRContent;
+
+	// A new file (first load or quality switch) starts with no subtitle selected, and its
+	// embedded track ids may differ, so (re)apply the chosen track now. The embedded list comes
+	// from the new file.
+	captionQueue = captionQueue.then(() => {
+		appliedCaption = null;
+	});
+	refreshEmbeddedTracks();
+	if (autoPickEmbeddedTrack()) {
+		return;
+	}
+	const idx = captions.isCaptionsEnabled.value ? captions.currentTrack.value ?? -1 : -1;
+	if (idx >= captionEntries.value.length) {
+		captions.currentTrack.value = -1;
+		captions.isCaptionsEnabled.value = false;
+		applyCaption(-1);
+		return;
+	}
+	applyCaption(idx);
+}
+
+function refreshEmbeddedTracks() {
+	embeddedTracks.value = moviElem.value?.player?.getSubtitleTracks() ?? [];
+	// OmniPlayer only reads the track list on apiready, which is before embedded tracks exist
+	captions.captionsTracks.value = getCaptionsTracks();
+}
+
+function onTracksChange() {
+	refreshEmbeddedTracks();
+	autoPickEmbeddedTrack();
+}
+
+/**
+ * With no default subtitle, turns on the embedded track in the user's language, if there is one.
+ * Runs once per video: embedded tracks only appear after load (on loadeddata or trackschange,
+ * whichever comes first), and a later run would override a track the user picked since.
+ */
+function autoPickEmbeddedTrack(): boolean {
+	if (!autoPickPending || embeddedTracks.value.length === 0) {
+		return false;
+	}
+	autoPickPending = false;
+	// something is already showing, picked by the user while the video loaded
+	if (captions.isCaptionsEnabled.value) {
+		return false;
+	}
+	const embeddedIdx = pickSubtitleTrackForLanguages(
+		embeddedTracks.value,
+		navigator.languages?.length ? navigator.languages : [navigator.language],
+	);
+	if (embeddedIdx === -1) {
+		return false;
+	}
+	// embedded entries come after the manifest ones in captionEntries
+	const idx = subtitleSources.value.length + embeddedIdx;
+	captions.currentTrack.value = idx;
+	captions.isCaptionsEnabled.value = true;
+	applyCaption(idx);
+	return true;
+}
+
 function onPlaying() {
 	emit("playing");
+	// movi only fires canplay after a load or a seek, not when it recovers from a stall, so
+	// without this the player status would stay "buffering"
+	emit("ready");
 }
 
 function onPaused() {
 	emit("paused");
-}
-
-function onWaiting() {
-	emit("waiting");
 }
 
 function onBuffering() {
@@ -478,17 +628,19 @@ function onBuffering() {
 }
 
 function onProgress() {
-	if (videoElem.value) {
-		const buffered = videoElem.value.buffered;
-		emit("buffer-spans", buffered);
-		const duration = videoElem.value.duration;
-		let bufferedTotal = 0;
-		for (let i = 0; i < buffered.length; i++) {
-			bufferedTotal += buffered.end(i) - buffered.start(i);
-		}
-		const bufferedPercentage = duration > 0 ? bufferedTotal / duration : 0;
-		emit("buffer-progress", bufferedPercentage);
+	const el = moviElem.value;
+	if (!el) {
+		return;
 	}
+	const buffered = el.buffered;
+	emit("buffer-spans", buffered);
+	const duration = el.duration;
+	let bufferedTotal = 0;
+	for (let i = 0; i < buffered.length; i++) {
+		bufferedTotal += buffered.end(i) - buffered.start(i);
+	}
+	const bufferedPercentage = duration > 0 ? bufferedTotal / duration : 0;
+	emit("buffer-progress", bufferedPercentage);
 }
 
 function onEnd() {
@@ -497,16 +649,15 @@ function onEnd() {
 
 function onError(err: Event) {
 	emit("error");
-	console.error("DirectPlayer: error:", err);
+	console.error("DirectPlayer: error:", (err as CustomEvent).detail ?? err);
 }
 
 onMounted(() => {
 	loadVideoSource();
 });
 
-onBeforeUnmount(() => {
-	destroyJassub();
-});
+// no unmount cleanup: removing <movi-player> from the DOM tears down its player, decoders,
+// AudioContext and the registered subtitle renderer
 
 watch([videoUrl, subtitleUrl], () => {
 	console.log("DirectPlayer: videoUrl or subtitleUrl changed");
@@ -533,7 +684,9 @@ defineExpose({
 	getPlaybackRate,
 	setPlaybackRate,
 	setAudioBoost,
-} satisfies MediaPlayerWithCaptions & MediaPlayerWithPlaybackRate & MediaPlayerWithAudioBoost & MediaPlayerWithQuality);
+	setHdrEnabled,
+	setStableVolumeEnabled,
+} satisfies MediaPlayerWithCaptions & MediaPlayerWithPlaybackRate & MediaPlayerWithAudioBoost & MediaPlayerWithQuality & MediaPlayerWithHdr & MediaPlayerWithStableVolume);
 </script>
 
 <!-- biome-ignore lint/suspicious/useScopedStyles: biome migration -->
@@ -549,16 +702,9 @@ defineExpose({
 	height: 100%;
 }
 
-.direct video {
+.direct movi-player {
 	display: block;
 	width: 100%;
 	height: 100%;
-	object-fit: contain;
-	object-position: 50% 50%;
-}
-
-.direct .jassub-canvas {
-	position: absolute;
-	pointer-events: none;
 }
 </style>
